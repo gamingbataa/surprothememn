@@ -1,0 +1,170 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 0. Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Primitives
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isSignedIn() { return request.auth != null; }
+    function isValidId(id) { return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$'); }
+    
+    // Check if the current user is an admin.
+    // In our app, we define admin based on an email hardcoded or a role on the user document.
+    // To bootstrap, let's allow a specific email or if the user doc says Admin. 
+    function isAdmin() {
+      return isSignedIn() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        (request.auth.token.email == 'gamingbataa123@gmail.com') ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin')
+      );
+    }
+    
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Entity Validation Builders
+    
+    // User validation
+    function isValidUser(data) {
+      return data.keys().hasAll(['email', 'role', 'createdAt', 'displayName'])
+        && data.size() >= 4
+        && data.email is string && data.email.size() <= 256
+        && data.displayName is string && data.displayName.size() <= 100
+        && data.role in ['user', 'admin']
+        && data.createdAt == request.time;
+    }
+    
+    function isValidUserUpdate(data) {
+      return data.email is string && data.email.size() <= 256
+        && data.displayName is string && data.displayName.size() <= 100
+        && data.role in ['user', 'admin'];
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) || isAdmin();
+      allow list: if isAdmin();
+      
+      allow create: if isOwner(userId)
+                    && isValidId(userId)
+                    && isValidUser(incoming())
+                    && incoming().role == 'user'; // cannot create self as admin
+      
+      allow update: if isValidId(userId)
+                    && isValidUserUpdate(incoming())
+                    && (
+                      (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName']) && incoming().role == existing().role)
+                      || isAdmin()
+                      || (isOwner(userId) && existing().email == 'gamingbataa123@gmail.com' && incoming().role == 'admin')
+                    );
+    }
+
+    match /admins/{adminId} {
+      // Allow read to themselves to check if they are in the admins list
+      allow get: if isOwner(adminId);
+    }
+
+    // Template validation
+    function isValidTemplate(data) {
+       return data.keys().hasAll(['name', 'description', 'price', 'image', 'category', 'isFree', 'createdAt'])
+         && data.name is string && data.name.size() <= 100
+         && data.description is string && data.description.size() <= 2000
+         && data.price is number
+         && data.image is string && data.image.size() <= 1048576
+         && data.category is string && data.category.size() <= 50
+         && data.isFree is bool
+         && (!data.keys().hasAny(['demoUrl']) || (data.demoUrl is string && data.demoUrl.size() <= 1000))
+         && (!data.keys().hasAny(['features']) || (data.features is list && data.features.size() <= 20))
+         && data.createdAt == request.time;
+    }
+    
+    function isValidTemplateUpdate(data) {
+       return data.name is string && data.name.size() <= 100
+         && data.description is string && data.description.size() <= 2000
+         && data.price is number
+         && data.image is string && data.image.size() <= 1048576
+         && data.category is string && data.category.size() <= 50
+         && data.isFree is bool
+         && (!data.keys().hasAny(['demoUrl']) || (data.demoUrl is string && data.demoUrl.size() <= 1000))
+         && (!data.keys().hasAny(['features']) || (data.features is list && data.features.size() <= 20));
+    }
+
+    match /templates/{templateId} {
+      allow read: if true; // public
+      
+      allow create: if isAdmin()
+                    && isValidId(templateId)
+                    && isValidTemplate(incoming());
+                    
+      allow update: if isAdmin()
+                    && isValidId(templateId)
+                    && isValidTemplateUpdate(incoming())
+                    && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'price', 'image', 'category', 'isFree', 'demoUrl', 'features']);
+                    
+      allow delete: if isAdmin() && isValidId(templateId);
+    }
+
+    // Order validation
+    function isValidOrder(data) {
+      return data.keys().hasAll(['userId', 'templateId', 'price', 'status', 'createdAt'])
+        && data.size() >= 5
+        && data.userId is string && data.userId.size() <= 128
+        && data.templateId is string && data.templateId.size() <= 128
+        && (!data.keys().hasAny(['userEmail']) || (data.userEmail is string && data.userEmail.size() <= 256))
+        && data.price is number
+        && data.status in ['pending', 'approved', 'rejected']
+        && data.createdAt == request.time;
+    }
+
+    match /orders/{orderId} {
+      allow get: if (isOwner(existing().userId) || isAdmin()) && isValidId(orderId);
+      allow list: if (isSignedIn() && existing().userId == request.auth.uid) || isAdmin();
+      
+      allow create: if isOwner(incoming().userId)
+                    && isValidId(orderId)
+                    && isValidOrder(incoming())
+                    && incoming().status == 'pending'
+                    // ensure user exists
+                    && exists(/databases/$(database)/documents/users/$(incoming().userId));
+                    
+      allow update: if isValidId(orderId)
+                    && (
+                      isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['status']) && incoming().status in ['approved', 'rejected']
+                    );
+    }
+
+    // ChatMessage validation
+    function isValidChat(data) {
+      return data.keys().hasAll(['sender', 'text', 'createdAt', 'isRead'])
+        && data.size() >= 4
+        && data.sender in ['user', 'admin']
+        && data.text is string && data.text.size() <= 2000
+        && data.isRead is bool
+        && data.createdAt == request.time;
+    }
+
+    match /users/{userId}/chats/{messageId} {
+      allow get: if isOwner(userId) || isAdmin();
+      allow list: if (isSignedIn() && userId == request.auth.uid) || isAdmin();
+      
+      allow create: if isValidId(userId) && isValidId(messageId) && isValidChat(incoming())
+                    && (
+                       (isOwner(userId) && incoming().sender == 'user') ||
+                       (isAdmin() && incoming().sender == 'admin')
+                    );
+                    
+      allow update: if isValidId(userId) && isValidId(messageId)
+                    && incoming().diff(existing()).affectedKeys().hasOnly(['isRead'])
+                    && incoming().isRead == true
+                    && (
+                       (isOwner(userId) && existing().sender == 'admin') ||
+                       (isAdmin() && existing().sender == 'user')
+                    );
+    }
+  }
+}
